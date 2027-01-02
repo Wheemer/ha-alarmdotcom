@@ -47,6 +47,9 @@ class AccessCollectionDocument(JsonApiBaseElement):
         return d
 
 
+_FORBIDDEN_SCHEDULE_KEYS = ("code", "pin", "credential", "token", "secret", "password")
+
+
 def validate_period(begin: datetime, end: datetime) -> tuple[str, str]:
     """Require explicit time zones and an increasing interval, then serialize UTC."""
     if begin.utcoffset() is None or end.utcoffset() is None:
@@ -61,7 +64,7 @@ def validate_period(begin: datetime, end: datetime) -> tuple[str, str]:
     return utc_text(begin), utc_text(end)
 
 
-def build_access_payload(resource: dict[str, Any], user_id: str, begin: str, end: str) -> dict[str, Any]:
+def _flatten_access_resource(resource: dict[str, Any], user_id: str, *, allow_weekly: bool) -> dict[str, Any]:
     """Flatten a fresh GET resource into the observed PUT shape, preserving fields."""
     if str(resource.get("id")) != user_id or resource.get("type") != "users/access/device-access":
         raise AccessValidationError("Access response does not match the requested user.")
@@ -71,7 +74,7 @@ def build_access_payload(resource: dict[str, Any], user_id: str, begin: str, end
         raise AccessValidationError("Access response is missing attributes or relationships.")
     if not {"temporarySchedule", "weeklySchedule", "userCode"} <= attributes.keys():
         raise AccessValidationError("Access response is missing required access fields.")
-    if attributes.get("weeklySchedule") is not None:
+    if not allow_weekly and attributes.get("weeklySchedule") is not None:
         # Replacing a restricted weekly plan has not been captured or tested.
         raise AccessValidationError("Weekly access schedules cannot be replaced by this action.")
     if {"id", "type"} & attributes.keys() or attributes.keys() & relationships.keys():
@@ -97,7 +100,59 @@ def build_access_payload(resource: dict[str, Any], user_id: str, begin: str, end
     if not isinstance(plan, dict) or plan.get("data") != []:
         raise AccessValidationError("Access plans are not supported by this action.")
     payload["systemsWithAccessPlanAccess"] = []
+    return payload
+
+
+def build_access_payload(resource: dict[str, Any], user_id: str, begin: str, end: str) -> dict[str, Any]:
+    """Build the temporary-access PUT payload, refusing weekly-schedule users."""
+    payload = _flatten_access_resource(resource, user_id, allow_weekly=False)
     payload["temporarySchedule"] = {"beginDateTime": begin, "endDateTime": end}
+    return payload
+
+
+def validate_weekly_schedule(value: Any) -> dict[str, Any]:
+    """
+    Validate a weekly schedule in Alarm.com's own returned shape.
+
+    The schedule is treated as opaque schedule data: it must be an object
+    of plain JSON values and must not carry any credential-like keys. Its
+    semantics are Alarm.com's; this only guarantees the write cannot
+    smuggle a code or secret into the access document.
+    """
+    if not isinstance(value, dict):
+        raise AccessValidationError("Weekly schedule must be an object in Alarm.com's returned format.")
+
+    def check(item: Any) -> Any:
+        if isinstance(item, dict):
+            cleaned = {}
+            for key, val in item.items():
+                if any(bad in str(key).lower() for bad in _FORBIDDEN_SCHEDULE_KEYS):
+                    raise AccessValidationError("Weekly schedule must not contain credential fields.")
+                cleaned[key] = check(val)
+            return cleaned
+        if isinstance(item, list):
+            return [check(val) for val in item]
+        if item is None or isinstance(item, (str, int, float, bool)):
+            return item
+        raise AccessValidationError("Weekly schedule contains an unsupported value.")
+
+    return check(deepcopy(value))
+
+
+def build_transition_payload(
+    resource: dict[str, Any], user_id: str, *,
+    temporary_schedule: dict[str, Any] | None, weekly_schedule: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """
+    Build a PUT payload that sets both schedule fields explicitly.
+
+    Used for access-type transitions: whichever schedule the target type
+    does not use is cleared to None, so a transition can never leave a
+    stale schedule of the other kind behind. Access plans are refused.
+    """
+    payload = _flatten_access_resource(resource, user_id, allow_weekly=True)
+    payload["temporarySchedule"] = deepcopy(temporary_schedule)
+    payload["weeklySchedule"] = validate_weekly_schedule(weekly_schedule) if weekly_schedule is not None else None
     return payload
 
 
@@ -164,9 +219,6 @@ def public_access_schedule(resource: dict[str, Any], user_id: str) -> dict[str, 
         "temporary_schedule": public_schedule,
         "credential_status": status if type(status) is int else None,
     }
-
-
-_FORBIDDEN_SCHEDULE_KEYS = ("code", "pin", "credential", "token", "secret", "password")
 
 
 def _public_weekly_schedule(value: Any) -> dict[str, Any] | None:
@@ -398,3 +450,81 @@ class DeviceAccessManager:
             )
             if not cleared(confirmed):
                 raise AccessValidationError("Alarm.com did not confirm the temporary schedule was cleared. Check the portal before retrying.")
+    async def set_access_type(
+        self, user_id: str, system_id: str, access_type: str, *,
+        begin: datetime | None = None, end: datetime | None = None,
+        weekly_schedule: dict[str, Any] | None = None,
+    ) -> None:
+        """
+        Transition one user to a new access type and verify by reading back.
+
+        at_all_times clears both schedules; temporary_access sets the
+        temporary window (dates required) and clears any weekly schedule;
+        restricted_schedule sets the weekly schedule (required, in the
+        format Alarm.com returns from get_user_access) and clears any
+        temporary window. The PIN and all other fields are preserved, and
+        access plans are refused. A write is confirmed only when the PUT
+        response, or one follow-up read, shows exactly the target state.
+        """
+        if not all(value and value.isascii() and value.isdecimal() for value in (user_id, system_id)):
+            raise AccessValidationError("User and system IDs must contain decimal digits only.")
+        if access_type == "at_all_times":
+            temporary: dict[str, Any] | None = None
+            weekly: dict[str, Any] | None = None
+        elif access_type == "temporary_access":
+            if begin is None or end is None:
+                raise AccessValidationError("Temporary access requires begin and end dates.")
+            start, finish = validate_period(begin, end)
+            temporary = {"beginDateTime": start, "endDateTime": finish}
+            weekly = None
+        elif access_type == "restricted_schedule":
+            if weekly_schedule is None:
+                raise AccessValidationError("Restricted schedule access requires a weekly schedule.")
+            temporary = None
+            weekly = validate_weekly_schedule(weekly_schedule)
+        else:
+            raise AccessValidationError(
+                "Access type must be at_all_times, temporary_access, or restricted_schedule."
+            )
+        url = f"{self._bridge.api_url}users/access/deviceAccesses/{user_id}"
+        async with self._lock:
+            current = await self._bridge.request(
+                "get", url, success_response_class=AccessDocument,
+                headers={"context-id": system_id},
+            )
+            payload = build_transition_payload(
+                current.data, user_id, temporary_schedule=temporary, weekly_schedule=weekly,
+            )
+            updated = await self._bridge.request(
+                "put", url, success_response_class=AccessDocument,
+                headers={"context-id": system_id}, json=payload,
+                allow_login_repair=False,
+            )
+
+            def matches(document: Any) -> bool:
+                data = getattr(document, "data", None)
+                if not isinstance(data, dict) or str(data.get("id")) != user_id:
+                    return False
+                attributes = data.get("attributes")
+                if not isinstance(attributes, dict):
+                    return False
+                if access_type == "temporary_access" and temporary is not None:
+                    return access_dates_match(data, user_id, temporary["beginDateTime"], temporary["endDateTime"]) \
+                        and attributes.get("weeklySchedule") is None
+                if attributes.get("temporarySchedule") is not None:
+                    return False
+                if access_type == "at_all_times":
+                    return attributes.get("weeklySchedule") is None
+                try:
+                    return _public_weekly_schedule(attributes.get("weeklySchedule")) == weekly
+                except AccessValidationError:
+                    return False
+
+            if matches(updated):
+                return
+            confirmed = await self._bridge.request(
+                "get", url, success_response_class=AccessDocument,
+                headers={"context-id": system_id},
+            )
+            if not matches(confirmed):
+                raise AccessValidationError("Alarm.com did not confirm the requested access type. Check the portal before retrying.")

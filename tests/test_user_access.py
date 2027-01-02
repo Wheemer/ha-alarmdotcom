@@ -215,3 +215,122 @@ async def test_clear_service_requires_admin(hass):
         DOMAIN, "clear_temporary_access", data, blocking=True, context=Context(user_id=admin.id),
     )
     clear.assert_awaited_once_with(USER, SYSTEM)
+
+
+from datetime import datetime  # noqa: E402
+
+from _pyalarmdotcomajax.access import validate_weekly_schedule  # noqa: E402
+
+WEEKLY = {"days": [1, 3], "window": {"beginTime": "09:00", "endTime": "17:00"}}
+
+
+async def _transition(bridge, before, after):
+    """Run one transition with a GET/PUT pair returning the given bodies."""
+    bridge.request = AsyncMock(side_effect=[
+        AccessDocument(data=body) for body in (before, after)
+    ])
+
+
+async def test_transition_to_at_all_times_clears_both_schedules():
+    """At All Times is an explicit state: both schedules null after the PUT."""
+    bridge = AlarmBridge()
+    before = resource(temporarySchedule={"beginDateTime": START, "endDateTime": END})
+    after = resource(isAllAccessUser=True)
+    await _transition(bridge, before, after)
+    await bridge.device_access.set_access_type(USER, SYSTEM, "at_all_times")
+    put = bridge.request.call_args_list[1]
+    assert put.kwargs["json"]["temporarySchedule"] is None
+    assert put.kwargs["json"]["weeklySchedule"] is None
+    assert put.kwargs["json"]["userCode"] == "private-pin-sentinel"
+    assert put.kwargs["allow_login_repair"] is False
+
+
+async def test_transition_weekly_to_temporary_clears_weekly():
+    """A restricted user can move to temporary; the weekly plan is cleared."""
+    bridge = AlarmBridge()
+    before = resource(weeklySchedule=WEEKLY)
+    after = resource(temporarySchedule={"beginDateTime": START, "endDateTime": END})
+    await _transition(bridge, before, after)
+    await bridge.device_access.set_access_type(
+        USER, SYSTEM, "temporary_access",
+        begin=datetime.fromisoformat(START), end=datetime.fromisoformat(END),
+    )
+    put = bridge.request.call_args_list[1]
+    assert put.kwargs["json"]["weeklySchedule"] is None
+    assert put.kwargs["json"]["temporarySchedule"] == {"beginDateTime": START, "endDateTime": END}
+
+
+async def test_transition_to_restricted_sets_weekly_and_clears_temporary():
+    """Restricted writes the weekly schedule and removes the temporary one."""
+    bridge = AlarmBridge()
+    before = resource(temporarySchedule={"beginDateTime": START, "endDateTime": END})
+    after = resource(weeklySchedule=WEEKLY)
+    await _transition(bridge, before, after)
+    await bridge.device_access.set_access_type(
+        USER, SYSTEM, "restricted_schedule", weekly_schedule=WEEKLY,
+    )
+    put = bridge.request.call_args_list[1]
+    assert put.kwargs["json"]["weeklySchedule"] == WEEKLY
+    assert put.kwargs["json"]["temporarySchedule"] is None
+
+
+async def test_transition_unconfirmed_is_reported():
+    """A PUT that leaves the old schedule in place is not a confirmation."""
+    bridge = AlarmBridge()
+    before = resource(temporarySchedule={"beginDateTime": START, "endDateTime": END})
+    await _transition(bridge, before, before)
+    bridge.request = AsyncMock(side_effect=[
+        AccessDocument(data=body) for body in (before, before, before)
+    ])
+    with pytest.raises(AccessValidationError, match="did not confirm"):
+        await bridge.device_access.set_access_type(USER, SYSTEM, "at_all_times")
+    writes = [call for call in bridge.request.call_args_list if call.args[0] == "put"]
+    assert len(writes) == 1
+
+
+@pytest.mark.parametrize(("access_type", "kwargs"), [
+    ("bogus_type", {}),
+    ("temporary_access", {}),
+    ("restricted_schedule", {}),
+    ("restricted_schedule", {"weekly_schedule": {"userCode": "1234"}}),
+    ("restricted_schedule", {"weekly_schedule": ["not", "a", "dict"]}),
+])
+async def test_transition_rejects_invalid_requests(access_type, kwargs):
+    """Unknown types and missing or credential-bearing inputs fail early."""
+    bridge = AlarmBridge()
+    bridge.request = AsyncMock()
+    with pytest.raises(AccessValidationError):
+        await bridge.device_access.set_access_type(USER, SYSTEM, access_type, **kwargs)
+    bridge.request.assert_not_awaited()
+
+
+def test_weekly_schedule_validation_rejects_credentials_and_non_json():
+    """Weekly schedules are opaque schedule data, never credential carriers."""
+    assert validate_weekly_schedule(WEEKLY) == WEEKLY
+    with pytest.raises(AccessValidationError):
+        validate_weekly_schedule({"window": {"pinCode": "1234"}})
+    with pytest.raises(AccessValidationError):
+        validate_weekly_schedule({"window": {"when": object()}})
+
+
+async def test_set_access_type_service_requires_admin_and_routes(hass):
+    """The transition action is admin-only and reaches the selected account."""
+    entry = account(hass)
+    setter = AsyncMock()
+    entry.runtime_data.hub.api.device_access.set_access_type = setter
+    admin = await hass.auth.async_create_user("Admin2", group_ids=[GROUP_ID_ADMIN])
+    user = await hass.auth.async_create_user("User2", group_ids=[GROUP_ID_USER])
+    async_register_access_service(hass)
+    data = {"config_entry_id": entry.entry_id, "system_id": SYSTEM, "user_id": USER,
+            "access_type": "restricted_schedule", "weekly_schedule": WEEKLY}
+    with pytest.raises(Unauthorized):
+        await hass.services.async_call(
+            DOMAIN, "set_access_type", data, blocking=True, context=Context(user_id=user.id),
+        )
+    setter.assert_not_awaited()
+    await hass.services.async_call(
+        DOMAIN, "set_access_type", data, blocking=True, context=Context(user_id=admin.id),
+    )
+    setter.assert_awaited_once_with(
+        USER, SYSTEM, "restricted_schedule", begin=None, end=None, weekly_schedule=WEEKLY,
+    )

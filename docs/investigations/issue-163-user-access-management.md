@@ -1,9 +1,8 @@
 # User access management, issue #163
 
 Follow-up to the temporary-access work in issue #108. Adds user discovery,
-an explicit access-type read, and clearing a temporary schedule. Weekly
-schedule updates and other access-type transitions remain unimplemented:
-they require captured portal evidence first, as noted in the #108 doc.
+an explicit access-type read, clearing a temporary schedule, and full
+access-type transitions including weekly schedule updates.
 
 ## New actions
 
@@ -16,6 +15,14 @@ they require captured portal evidence first, as noted in the #108 doc.
   temporary schedule, preserving the PIN and all other settings, and
   verifies the result with a read-back. Weekly schedules and access
   plans are refused, matching the temporary-access builder's guards.
+- `alarmdotcom.set_access_type` (admin-only): transitions a user
+  between at_all_times, temporary_access, and restricted_schedule.
+  Both schedule fields are always written explicitly, so the schedule
+  the new type does not use is cleared rather than left stale. The
+  weekly schedule is accepted and returned in Alarm.com's own format:
+  it is validated as plain, credential-free schedule data and compared
+  verbatim on read-back, without reinterpreting its semantics. Access
+  plans are refused.
 
 No action returns a PIN, a raw access document, or arbitrary server
 descriptions. Responses use the same strict projection style as
@@ -56,12 +63,13 @@ confirmed on a real account:
 2. Call `get_user_access` for one user in each access state (At All
    Times, Restricted Schedule, Temporary Access) and confirm the
    reported types match the portal.
-3. Use a disposable existing user for `clear_temporary_access`:
-   confirm in the portal that the temporary schedule is gone, the PIN
-   and role are unchanged, and another user is unaffected. The #108
-   investigation listed schedule clearing as requiring a separate
-   capture; this implementation reuses the proven payload shape with a
-   null schedule and fails closed unless a read-back confirms it.
+3. Use a disposable existing user for `clear_temporary_access` and
+   for each `set_access_type` transition: confirm in the portal that
+   the resulting access type and schedules match, the PIN and role are
+   unchanged, and another user is unaffected. The #108 investigation
+   listed schedule clearing as requiring a separate capture; these
+   writes reuse the proven payload shape and fail closed unless a
+   read-back confirms the exact target state.
 
 Reading or saving access data confirms what Alarm.com reports, not
 that every panel and lock has synchronized or enforces the change.

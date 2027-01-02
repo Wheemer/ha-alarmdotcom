@@ -250,7 +250,11 @@ The response-only `alarmdotcom.get_user_access` action accepts the same account,
 
 ### Clear a temporary access schedule
 
-The admin-only `alarmdotcom.clear_temporary_access` action clears an existing user's temporary schedule, preserving the existing PIN and every other access setting, and verifies the cleared schedule by reading it back. Weekly schedules and access plans are refused. Changing access types beyond this clear, and updating weekly schedules, remain outside this build and require captured portal evidence first.
+The admin-only `alarmdotcom.clear_temporary_access` action clears an existing user's temporary schedule, preserving the existing PIN and every other access setting, and verifies the cleared schedule by reading it back. Weekly schedules and access plans are refused.
+
+### Change a user's access type
+
+The admin-only `alarmdotcom.set_access_type` action transitions an existing user between `at_all_times`, `temporary_access` (requires `begin` and `end`), and `restricted_schedule` (requires `weekly_schedule`, in the format returned by `alarmdotcom.get_user_access`). Whichever schedule the new type does not use is cleared, the existing PIN and every other access setting are preserved, and the result is verified by reading it back. Access plans are refused. The weekly schedule is treated as Alarm.com's own format: it is validated as credential-free schedule data, not reinterpreted.
 
 ---
 

@@ -211,3 +211,63 @@ clear_temporary_access:
       required: true
       selector:
         text:
+set_access_type:
+  name: Set user access type
+  description: >-
+    Change an existing user's access type to at all times, temporary
+    access, or a restricted weekly schedule, preserving the existing PIN
+    and every other access setting. Requires a Home Assistant
+    administrator when called by a user. Temporary access requires begin
+    and end; a restricted schedule requires the weekly schedule in the
+    format returned by Get user access. The schedule not used by the new
+    type is cleared. Access plans are unsupported. Saving does not
+    confirm that all panels and locks have synchronized.
+  fields:
+    config_entry_id:
+      name: Alarm.com account
+      required: true
+      selector:
+        config_entry:
+          integration: alarmdotcom
+    system_id:
+      name: System ID
+      description: Alarm.com system ID belonging to the selected account.
+      required: true
+      selector:
+        text:
+    user_id:
+      name: User ID
+      description: Existing Alarm.com user ID from the portal user page URL.
+      required: true
+      selector:
+        text:
+    access_type:
+      name: Access type
+      description: One of at_all_times, temporary_access, or restricted_schedule.
+      required: true
+      selector:
+        select:
+          options:
+            - at_all_times
+            - temporary_access
+            - restricted_schedule
+    begin:
+      name: Access start
+      description: Required for temporary access. ISO 8601 date and time including Z or an explicit UTC offset.
+      required: false
+      example: "2027-01-05T12:00:00-05:00"
+      selector:
+        text:
+    end:
+      name: Access end
+      description: Required for temporary access, after the start.
+      required: false
+      example: "2027-01-10T12:00:00-05:00"
+      selector:
+        text:
+    weekly_schedule:
+      name: Weekly schedule
+      description: Required for restricted schedule access, in the format returned by Get user access.
+      required: false
+      selector:
+        object:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable, Coroutine
 from typing import TYPE_CHECKING, Any
 
 from _pyalarmdotcomajax.access import AccessValidationError
@@ -22,6 +23,7 @@ SERVICE_GET_TEMPORARY_USER_SCHEDULE = "get_temporary_user_schedule"
 SERVICE_GET_USER_ACCESS = "get_user_access"
 SERVICE_LIST_USERS = "list_users"
 SERVICE_CLEAR_TEMPORARY_ACCESS = "clear_temporary_access"
+SERVICE_SET_ACCESS_TYPE = "set_access_type"
 
 _ALL_SERVICES = (
     SERVICE_SET_TEMPORARY_ACCESS,
@@ -29,6 +31,7 @@ _ALL_SERVICES = (
     SERVICE_GET_USER_ACCESS,
     SERVICE_LIST_USERS,
     SERVICE_CLEAR_TEMPORARY_ACCESS,
+    SERVICE_SET_ACCESS_TYPE,
 )
 
 
@@ -104,7 +107,41 @@ def async_register_access_service(hass: HomeAssistant) -> None:
         }),
     )
 
-    def read_service(method_name: str, error_message: str, *, needs_user: bool = True):
+    async def set_access_type(call: ServiceCall) -> None:
+        """Transition the user to a new access type on the selected account."""
+        api = selected_api(call)
+        try:
+            await api.device_access.set_access_type(
+                call.data["user_id"], call.data["system_id"], call.data["access_type"],
+                begin=call.data.get("begin"), end=call.data.get("end"),
+                weekly_schedule=call.data.get("weekly_schedule"),
+            )
+        except AccessValidationError as err:
+            raise ServiceValidationError(str(err)) from None
+        except Exception:
+            raise HomeAssistantError(
+                "Could not confirm the access update. Check the Alarm.com portal before retrying."
+            ) from None
+
+    async_register_admin_service(
+        hass,
+        DOMAIN,
+        SERVICE_SET_ACCESS_TYPE,
+        set_access_type,
+        schema=vol.Schema({
+            vol.Required("config_entry_id"): cv.string,
+            vol.Required("system_id"): cv.string,
+            vol.Required("user_id"): cv.string,
+            vol.Required("access_type"): cv.string,
+            vol.Optional("begin"): cv.datetime,
+            vol.Optional("end"): cv.datetime,
+            vol.Optional("weekly_schedule"): dict,
+        }),
+    )
+
+    def read_service(
+        method_name: str, error_message: str, *, needs_user: bool = True,
+    ) -> Callable[[ServiceCall], Coroutine[Any, Any, ServiceResponse]]:
         """Build a read-only response action bound to the selected account."""
 
         async def read(call: ServiceCall) -> ServiceResponse:
