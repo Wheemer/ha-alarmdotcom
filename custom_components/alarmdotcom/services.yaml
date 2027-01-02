@@ -135,3 +135,79 @@ get_temporary_user_schedule:
       required: true
       selector:
         text:
+list_users:
+  name: List access users
+  description: >-
+    List the Alarm.com users with device access on a system, with each
+    user's access type, credential status, and schedules. Returns response
+    data without any PIN or code. Names are included only when Alarm.com
+    provides them for a user.
+  fields:
+    config_entry_id:
+      name: Alarm.com account
+      required: true
+      selector:
+        config_entry:
+          integration: alarmdotcom
+    system_id:
+      name: System ID
+      description: Alarm.com system ID belonging to the selected account.
+      required: true
+      selector:
+        text:
+
+get_user_access:
+  name: Get user access
+  description: >-
+    Read one user's access type (at all times, restricted schedule, or
+    temporary access), paused flag, credential status, and saved weekly
+    and temporary schedules. Returns response data without a PIN. The
+    access type is derived from both schedule fields, never from a null
+    temporary schedule alone.
+  fields:
+    config_entry_id:
+      name: Alarm.com account
+      required: true
+      selector:
+        config_entry:
+          integration: alarmdotcom
+    system_id:
+      name: System ID
+      description: Alarm.com system ID belonging to the selected account.
+      required: true
+      selector:
+        text:
+    user_id:
+      name: User ID
+      description: Existing Alarm.com user ID from the portal user page URL.
+      required: true
+      selector:
+        text:
+
+clear_temporary_access:
+  name: Clear temporary user access
+  description: >-
+    Clear an existing user's temporary schedule, preserving the existing
+    PIN and every other access setting. Requires a Home Assistant
+    administrator when called by a user. Weekly schedules and access
+    plans are unsupported. Saving does not confirm that all panels and
+    locks have synchronized.
+  fields:
+    config_entry_id:
+      name: Alarm.com account
+      required: true
+      selector:
+        config_entry:
+          integration: alarmdotcom
+    system_id:
+      name: System ID
+      description: Alarm.com system ID belonging to the selected account.
+      required: true
+      selector:
+        text:
+    user_id:
+      name: User ID
+      description: Existing Alarm.com user ID from the portal user page URL.
+      required: true
+      selector:
+        text:

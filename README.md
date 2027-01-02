@@ -238,7 +238,19 @@ The response-only `alarmdotcom.get_temporary_user_schedule` action accepts the s
 
 Response fields are `temporary_schedule` (an object with UTC `begin`/`end`, or null) and `credential_status` (Alarm.com's numeric status, or null). No PIN, raw access document, or arbitrary server description is returned. Status values are not translated into undocumented synchronization guarantees. A null temporary schedule does not mean access is unrestricted; another access type may apply.
 
-This is a standard HA action with response data. An existing MCP connection that supports those actions can call it without integration-specific MCP code. Reading confirms what Alarm.com reports, not enforcement or completed synchronization on every lock/panel. User/system name pickers and unrestricted/weekly access management remain outside this build.
+This is a standard HA action with response data. An existing MCP connection that supports those actions can call it without integration-specific MCP code. Reading confirms what Alarm.com reports, not enforcement or completed synchronization on every lock/panel.
+
+### List access users
+
+The response-only `alarmdotcom.list_users` action takes the account and system ID and returns the system's device-access users: `user_id`, `name` (from the Alarm.com user record, when one is provided), `access_type`, `is_access_paused`, `credential_status`, and the saved `temporary_schedule` and `weekly_schedule`. No PIN or raw access document is returned.
+
+### Read a user's access type and schedules
+
+The response-only `alarmdotcom.get_user_access` action accepts the same account, system ID, and user ID and returns the same fields as `list_users` for one user. `access_type` is `temporary_access` when a temporary schedule is saved, `restricted_schedule` when a weekly schedule is saved, `at_all_times` only when neither schedule is saved and Alarm.com flags the user as an all-access user, and `unknown` otherwise - unrestricted access is never inferred from a null temporary schedule alone.
+
+### Clear a temporary access schedule
+
+The admin-only `alarmdotcom.clear_temporary_access` action clears an existing user's temporary schedule, preserving the existing PIN and every other access setting, and verifies the cleared schedule by reading it back. Weekly schedules and access plans are refused. Changing access types beyond this clear, and updating weekly schedules, remain outside this build and require captured portal evidence first.
 
 ---
 

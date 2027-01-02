@@ -32,6 +32,21 @@ class AccessDocument(JsonApiBaseElement):
         return d
 
 
+@dataclass(repr=False)
+class AccessCollectionDocument(JsonApiBaseElement):
+    """A list of access resources, kept raw in memory and never in a repr."""
+
+    data: list[dict[str, Any]] = field(repr=False, default_factory=list)
+    meta: dict[str, Any] = field(repr=False, default_factory=dict)
+
+    @classmethod
+    def __pre_deserialize__(cls, d: dict[Any, Any]) -> dict[Any, Any]:
+        """Require a JSON:API collection of access resources."""
+        if "errors" in d or not isinstance(d.get("data"), list):
+            raise AccessValidationError("Expected a list of access resources.")
+        return d
+
+
 def validate_period(begin: datetime, end: datetime) -> tuple[str, str]:
     """Require explicit time zones and an increasing interval, then serialize UTC."""
     if begin.utcoffset() is None or end.utcoffset() is None:
@@ -86,6 +101,20 @@ def build_access_payload(resource: dict[str, Any], user_id: str, begin: str, end
     return payload
 
 
+def build_clear_temporary_payload(resource: dict[str, Any], user_id: str) -> dict[str, Any]:
+    """
+    Build a payload that clears the temporary schedule, preserving all else.
+
+    Reuses the temporary-access builder's strict validation (including its
+    refusal of weekly schedules and access plans) with a sentinel period,
+    then replaces the schedule with None, which is how the proven payload
+    represents a user with no temporary schedule.
+    """
+    payload = build_access_payload(resource, user_id, "2000-01-01T00:00:00.000Z", "2000-01-02T00:00:00.000Z")
+    payload["temporarySchedule"] = None
+    return payload
+
+
 def access_dates_match(resource: dict[str, Any], user_id: str, begin: str, end: str) -> bool:
     """Compare timezone-aware instants, accepting equivalent server formatting."""
     if str(resource.get("id")) != user_id or resource.get("type") != "users/access/device-access":
@@ -134,6 +163,85 @@ def public_access_schedule(resource: dict[str, Any], user_id: str) -> dict[str, 
     return {
         "temporary_schedule": public_schedule,
         "credential_status": status if type(status) is int else None,
+    }
+
+
+_FORBIDDEN_SCHEDULE_KEYS = ("code", "pin", "credential", "token", "secret", "password")
+
+
+def _public_weekly_schedule(value: Any) -> dict[str, Any] | None:
+    """Copy a weekly schedule, recursively dropping any credential-like keys."""
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        raise AccessValidationError("Access response contains an invalid weekly schedule.")
+
+    def clean(item: Any) -> Any:
+        if isinstance(item, dict):
+            return {
+                key: clean(val)
+                for key, val in item.items()
+                if not any(bad in str(key).lower() for bad in _FORBIDDEN_SCHEDULE_KEYS)
+            }
+        if isinstance(item, list):
+            return [clean(val) for val in item]
+        return item if item is None or isinstance(item, (str, int, float, bool)) else None
+
+    return clean(value)
+
+
+def access_type_for(attributes: dict[str, Any]) -> str:
+    """
+    Name the access type from both schedule fields, never from one alone.
+
+    A null temporary schedule by itself does not prove unrestricted access;
+    at_all_times is reported only when neither schedule is present and the
+    resource explicitly flags the user as an all-access user. A user
+    carrying both schedules is ambiguous and is refused rather than guessed.
+    """
+    has_temporary = attributes.get("temporarySchedule") is not None
+    has_weekly = attributes.get("weeklySchedule") is not None
+    if has_temporary and has_weekly:
+        raise AccessValidationError("Access response contains both temporary and weekly schedules.")
+    if has_temporary:
+        return "temporary_access"
+    if has_weekly:
+        return "restricted_schedule"
+    # With neither schedule, unrestricted access is stated explicitly by the
+    # resource's isAllAccessUser flag (the same attribute independent
+    # Alarm.com clients read from this resource type). Anything else is
+    # reported as unknown rather than inferred.
+    return "at_all_times" if attributes.get("isAllAccessUser") is True else "unknown"
+
+
+def public_user_name(resource: dict[str, Any]) -> str | None:
+    """
+    Read a display name from a users/user resource.
+
+    Names live on the user resource (firstName/lastName, with lastName alone
+    when useOnlyOneName is set), not on the device-access resource.
+    """
+    attributes = resource.get("attributes") or {}
+    first, last = attributes.get("firstName"), attributes.get("lastName")
+    if attributes.get("useOnlyOneName") is True:
+        return last if isinstance(last, str) and last else None
+    parts = [part for part in (first, last) if isinstance(part, str) and part]
+    return " ".join(parts) if parts else None
+
+
+def public_user_access(resource: dict[str, Any], user_id: str, name: str | None = None) -> dict[str, Any]:
+    """Project one access resource onto a credential-free user access view."""
+    base = public_access_schedule(resource, user_id)
+    attributes = resource.get("attributes") or {}
+    paused = attributes.get("isAccessPaused")
+    return {
+        "user_id": user_id,
+        "name": name,
+        "access_type": access_type_for(attributes),
+        "is_access_paused": paused if type(paused) is bool else None,
+        "credential_status": base["credential_status"],
+        "temporary_schedule": base["temporary_schedule"],
+        "weekly_schedule": _public_weekly_schedule(attributes.get("weeklySchedule")),
     }
 
 
@@ -188,3 +296,105 @@ class DeviceAccessManager:
             )
             if not access_dates_match(confirmed.data, user_id, start, finish):
                 raise AccessValidationError("Alarm.com did not confirm the requested access dates. Check the portal before retrying.")
+    async def get_user_access(self, user_id: str, system_id: str) -> dict[str, Any]:
+        """Read one user's access type and schedules, without any credential."""
+        if not all(value and value.isascii() and value.isdecimal() for value in (user_id, system_id)):
+            raise AccessValidationError("User and system IDs must contain decimal digits only.")
+        async with self._lock:
+            current = await self._bridge.request(
+                "get", f"{self._bridge.api_url}users/access/deviceAccesses/{user_id}",
+                success_response_class=AccessDocument, headers={"context-id": system_id},
+            )
+            return public_user_access(current.data, user_id)
+
+    async def _get_collection(self, path: str, system_id: str, *, paginated: bool) -> list[dict[str, Any]]:
+        """Fetch a JSON:API collection, following totalCount pagination if offered."""
+        items: list[dict[str, Any]] = []
+        start_index = 0
+        while True:
+            url = f"{self._bridge.api_url}{path}"
+            if paginated:
+                url += (
+                    f"?batchSize=100&startIndex={start_index}"
+                    "&includeChildScope=false&searchString=&sortByAccess=true"
+                )
+            collection = await self._bridge.request(
+                "get", url, success_response_class=AccessCollectionDocument,
+                headers={"context-id": system_id},
+            )
+            items.extend(item for item in collection.data if isinstance(item, dict))
+            total = (collection.meta or {}).get("totalCount")
+            try:
+                total_count = int(total) if total is not None else None
+            except (TypeError, ValueError):
+                total_count = None
+            if not paginated or total_count is None or len(items) >= total_count or not collection.data:
+                return items
+            start_index += len(collection.data)
+
+    async def list_users(self, system_id: str) -> dict[str, Any]:
+        """
+        List the system's access users, joined with their user names.
+
+        Names come from the users/users collection (firstName/lastName on
+        the users/user resource); access state comes from the
+        users/access/deviceAccesses collection, joined on each access
+        resource's user relationship. Only the public projection is
+        returned; no PIN or raw document leaves this method.
+        """
+        if not (system_id and system_id.isascii() and system_id.isdecimal()):
+            raise AccessValidationError("System ID must contain decimal digits only.")
+        async with self._lock:
+            names: dict[str, str | None] = {}
+            for item in await self._get_collection("users/users", system_id, paginated=True):
+                if item.get("type") == "users/user":
+                    names[str(item.get("id"))] = public_user_name(item)
+            users = []
+            for item in await self._get_collection("users/access/deviceAccesses", system_id, paginated=False):
+                if item.get("type") != "users/access/device-access":
+                    raise AccessValidationError("Access list contains an unexpected resource.")
+                user_id = str(item.get("id"))
+                related = ((item.get("relationships") or {}).get("user") or {}).get("data") or {}
+                name = names.get(str(related.get("id"))) if related.get("id") else names.get(user_id)
+                users.append(public_user_access(item, user_id, name=name))
+            return {"users": users}
+
+    async def clear_temporary_access(self, user_id: str, system_id: str) -> None:
+        """
+        Clear one user's temporary schedule and require a confirming read.
+
+        This is the proven-payload transition toward unrestricted access:
+        the temporary schedule is set to None (its no-schedule representation)
+        while every other field, including the PIN, is preserved. Weekly
+        schedules and access plans are refused by the payload builder.
+        """
+        if not all(value and value.isascii() and value.isdecimal() for value in (user_id, system_id)):
+            raise AccessValidationError("User and system IDs must contain decimal digits only.")
+        url = f"{self._bridge.api_url}users/access/deviceAccesses/{user_id}"
+        async with self._lock:
+            current = await self._bridge.request(
+                "get", url, success_response_class=AccessDocument,
+                headers={"context-id": system_id},
+            )
+            payload = build_clear_temporary_payload(current.data, user_id)
+            updated = await self._bridge.request(
+                "put", url, success_response_class=AccessDocument,
+                headers={"context-id": system_id}, json=payload,
+                allow_login_repair=False,
+            )
+
+            def cleared(document: Any) -> bool:
+                data = getattr(document, "data", None)
+                if not isinstance(data, dict) or str(data.get("id")) != user_id:
+                    return False
+                attributes = data.get("attributes")
+                return isinstance(attributes, dict) and attributes.get("temporarySchedule") is None
+
+            if cleared(updated):
+                return
+            confirmed = await self._bridge.request(
+                "get", url, success_response_class=AccessDocument,
+                headers={"context-id": system_id},
+            )
+            if not cleared(confirmed):
+                raise AccessValidationError("Alarm.com did not confirm the temporary schedule was cleared. Check the portal before retrying.")
