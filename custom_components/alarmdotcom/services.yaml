@@ -178,6 +178,8 @@ trigger_panic:
       description: >-
         Optional mobile PanicClassId (pcid). When omitted, the integration
         picks the class that matches panic_type from the dashboard payload.
+        When given, it must be a class Alarm.com reports for that panic_type
+        on this account; unsupported classes fail instead of falling back.
       required: false
       selector:
         number:

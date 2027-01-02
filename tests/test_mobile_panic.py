@@ -59,11 +59,44 @@ def test_resolve_panic_class_id_match() -> None:
 
 
 def test_resolve_panic_class_id_explicit() -> None:
-    """An explicit panic_class_id bypasses dashboard metadata."""
-    assert resolve_panic_class_id([], panic_type_id=1, panic_class_id=7) == 7
+    """An explicit panic_class_id is honoured when Alarm.com reports it."""
+    items = [
+        {"panic_class_id": 1, "panic_type_id": 0},
+        {"panic_class_id": 7, "panic_type_id": 1},
+    ]
+    assert resolve_panic_class_id(items, panic_type_id=1, panic_class_id=7) == 7
+
+
+def test_resolve_panic_class_id_explicit_unreported() -> None:
+    """An explicit panic_class_id Alarm.com does not report fails closed."""
+    items = [{"panic_class_id": 5, "panic_type_id": 1}]
+    with pytest.raises(ValueError, match="not a panic class"):
+        resolve_panic_class_id(items, panic_type_id=1, panic_class_id=7)
+
+
+def test_resolve_panic_class_id_explicit_wrong_type() -> None:
+    """An explicit class reported only for another panic type fails closed."""
+    items = [{"panic_class_id": 7, "panic_type_id": 0}]
+    with pytest.raises(ValueError, match="not a panic class"):
+        resolve_panic_class_id(items, panic_type_id=1, panic_class_id=7)
 
 
 def test_resolve_panic_class_id_missing() -> None:
     """Missing metadata raises when panic_class_id cannot be inferred."""
     with pytest.raises(ValueError, match="no panic classes"):
         resolve_panic_class_id([], panic_type_id=1, panic_class_id=None)
+
+
+def test_resolve_panic_class_id_unsupported_type() -> None:
+    """
+    A requested type with no matching class raises, never falls back.
+
+    Regression for PR #253 review: this used to return items[0], silently
+    dispatching the first panic class Alarm.com reported.
+    """
+    items = [
+        {"panic_class_id": 1, "panic_type_id": 0},
+        {"panic_class_id": 5, "panic_type_id": 2},
+    ]
+    with pytest.raises(ValueError, match="no panic class"):
+        resolve_panic_class_id(items, panic_type_id=1, panic_class_id=None)

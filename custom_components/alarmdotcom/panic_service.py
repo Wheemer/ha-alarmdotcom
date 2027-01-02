@@ -88,8 +88,10 @@ def async_register_panic_service(hass: HomeAssistant) -> None:
             )
         except ValueError as err:
             raise ServiceValidationError(
-                "Could not determine PanicClassId. "
-                "Pass panic_class_id explicitly or confirm panic buttons exist in the mobile app."
+                "Could not determine a supported PanicClassId for the requested "
+                "panic type. Confirm panic buttons exist in the mobile app, and "
+                "that an explicit panic_class_id matches one Alarm.com reports "
+                "for that panic type on this account."
             ) from err
 
         try:

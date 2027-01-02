@@ -182,14 +182,33 @@ def resolve_panic_class_id(
     panic_type_id: int,
     panic_class_id: int | None,
 ) -> int:
-    """Pick a PanicClassId for the requested panic type."""
+    """
+    Pick a PanicClassId for the requested panic type.
+
+    Fail closed: never fall back to an unrelated class. An explicit
+    panic_class_id is honoured only when Alarm.com reports that exact
+    class for the requested panic type on this account.
+    """
+    if not items:
+        raise ValueError("no panic classes returned by Alarm.com for this account")
     if panic_class_id is not None:
+        matches = [
+            item
+            for item in items
+            if item.get("panic_class_id") == panic_class_id
+            and item.get("panic_type_id") == panic_type_id
+        ]
+        if not matches:
+            raise ValueError(
+                "panic_class_id is not a panic class Alarm.com reports "
+                "for the requested panic type on this account"
+            )
         return panic_class_id
     matches = [item for item in items if item.get("panic_type_id") == panic_type_id]
-    if not matches and items:
-        matches = [items[0]]
     if not matches:
-        raise ValueError("no panic classes returned by Alarm.com for this account")
+        raise ValueError(
+            "no panic class returned by Alarm.com for the requested panic type"
+        )
     return int(matches[0]["panic_class_id"])
 
 
